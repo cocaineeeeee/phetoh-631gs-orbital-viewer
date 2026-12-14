@@ -1,0 +1,344 @@
+#INFO: **** input file is <local_path> ****
+"""Local (WSL) run: (R)-1-phenylethanol at the HD-054 chosen geometry (no re-optimisation), B3LYP/6-31G* (no diffuse).
+
+Steps
+  0  validation: neutral and N+1 SCF in 6-31+G* must reproduce the HD-054 server energies (same geometry, grid 4).
+  1  neutral RKS B3LYP/6-31G*; internal stability check; MO table.
+  2  full TDDFT (X and Y, not TDA), 20 singlets + 20 triplets (Davidson, 28 solved, lowest 20 kept; residual 2-norm
+     computed explicitly; lowest-20 completeness checked with a separate 40-root solve).
+  3  N+1 (charge -1, doublet) and N-1 (charge +1, doublet) UKS B3LYP/6-31G*; internal stability check; orbital tables
+     with composition and overlaps with the neutral MOs.
+  4  NTOs = SVD of (X+Y) for S1-S5, T1-T5; table of every NTO pair (weight >= 0.01, at least 2) on every neutral MO.
+Phase convention: every MO and NTO is sign-fixed so its AO coefficient of largest magnitude is positive.
+Usage: python -I calc.py OUTDIR GEOMETRY_XYZ INTERNAL_COORDS_JSON
+"""
+import sys, os, json, time, csv
+import numpy as np
+from pyscf import gto, dft, tdscf, lib
+from pyscf.tools import molden
+
+OUT, GEO, ICF = sys.argv[1:4]
+os.makedirs(OUT, exist_ok=True)
+for d in ("pyscf_logs", "orbitals_molden", "tables", "nto_mo_tables"):
+    os.makedirs(f"{OUT}/{d}", exist_ok=True)
+lib.num_threads(16)
+HEV = 27.211386245988; BOHR = 0.529177210903
+L = open(GEO).read().splitlines(); n = int(L[0])
+ATOMS = [(l.split()[0], tuple(float(x) for x in l.split()[1:4])) for l in L[2:2 + n]]
+IC = json.load(open(ICF))
+REF = {"neutral_6-31+g*": -386.1012733478941, "anion_6-31+g*": -386.06572046207646}
+summary = {"geometry_file": os.path.basename(GEO), "geometry_comment": L[1], "functional": "b3lyp",
+           "grid_level": 4, "scf_conv_tol": 1e-10, "cart": False, "pyscf": __import__("pyscf").__version__, "steps": {}}
+T0 = time.time()
+
+
+def stamp(msg):
+    print(f"[{time.time() - T0:8.1f}s] {msg}", flush=True)
+
+
+def build(basis, charge, spin, log):
+    return gto.M(atom=ATOMS, unit="Angstrom", basis=basis, charge=charge, spin=spin, symmetry=False, cart=False,
+                 verbose=4, output=f"{OUT}/pyscf_logs/{log}", max_memory=11000)
+
+
+def scf(mol, restricted):
+    mf = (dft.RKS if restricted else dft.UKS)(mol); mf.xc = "b3lyp"; mf.grids.level = 4; mf.conv_tol = 1e-10
+    mf.max_cycle = 300; mf.kernel()
+    return mf
+
+
+def phase_fix(C):
+    C = np.array(C, copy=True)
+    idx = np.argmax(np.abs(C), axis=0)
+    s = np.sign(C[idx, np.arange(C.shape[1])]); s[s == 0] = 1
+    return C * s
+
+
+def stab(mf):
+    """Internal stability; returns (stable, lowest Hessian eigenvalue info) via PySCF's stability analysis."""
+    res = mf.stability(internal=True, external=False, return_status=True)
+    return bool(res[2])                                    # (mo_i, mo_e, stable_i, stable_e)
+
+
+# ---------------- 0 validation against HD-054 (6-31+G*) ----------------
+stamp("step 0 validation")
+v = {}
+m = build("6-31+g*", 0, 0, "validation_neutral_6-31+Gs.log"); mf = scf(m, True)
+v["neutral"] = {"e_local": mf.e_tot, "e_HD054_server": REF["neutral_6-31+g*"], "diff_Eh": mf.e_tot - REF["neutral_6-31+g*"]}
+m = build("6-31+g*", -1, 1, "validation_anion_6-31+Gs.log"); mf = scf(m, False)
+v["anion"] = {"e_local": mf.e_tot, "e_HD054_server": REF["anion_6-31+g*"], "diff_Eh": mf.e_tot - REF["anion_6-31+g*"]}
+summary["steps"]["0_validation_6-31+Gs"] = v
+stamp(f"validation {v}")
+
+# ---------------- 1 neutral ----------------
+stamp("step 1 neutral 6-31G*")
+mol = build("6-31g*", 0, 0, "neutral_RKS_6-31Gs.log")
+mfN = scf(mol, True)
+mfN.mo_coeff = phase_fix(mfN.mo_coeff)
+stN = stab(mfN)
+S = mol.intor("int1e_ovlp"); X = mol.atom_coords(); nao = mol.nao
+occN = mfN.mo_occ > 0; nocc = int(occN.sum()); nmo = mfN.mo_coeff.shape[1]
+summary["steps"]["1_neutral"] = {"converged": bool(mfN.converged), "e_tot": mfN.e_tot, "nao": nao, "nmo": nmo,
+                                  "homo_1based": nocc, "internal_stable": stN,
+                                  "homo_eV": float(mfN.mo_energy[nocc - 1] * HEV), "lumo_eV": float(mfN.mo_energy[nocc] * HEV)}
+molden.from_mo(mol, f"{OUT}/orbitals_molden/neutral_RKS_6-31Gs.molden", mfN.mo_coeff, ene=mfN.mo_energy, occ=mfN.mo_occ)
+
+# composition (as HD-054 candidates.py, no diffuse group in this basis)
+ring = IC["ring"]; nrm = np.linalg.svd(X[ring] - X[ring].mean(0))[2][2]
+with mol.with_common_orig(X.mean(0)):
+    r2 = mol.intor("int1e_r2"); r1 = mol.intor("int1e_r")
+lab = mol.ao_labels(fmt=False)
+grp = np.array(["ring" if ia in ring else "O" if ia == IC["O"] else "Calpha/CH3/H" for (ia, sy, nl, mm) in lab], dtype=object)
+loc = mol.ao_loc_nr()
+
+
+def compose(c):
+    g = c * (S @ c); out = {k: float(g[grp == k].sum()) for k in ("ring", "O", "Calpha/CH3/H")}
+    cpi = np.zeros(nao)
+    for ia in ring:
+        for ib in range(mol.nbas):
+            if mol.bas_atom(ib) == ia and mol.bas_angular(ib) == 1:
+                i0 = loc[ib]
+                for k in range(mol.bas_nctr(ib)):
+                    p = c[i0 + 3 * k:i0 + 3 * k + 3]; cpi[i0 + 3 * k:i0 + 3 * k + 3] = (p @ nrm) * nrm
+    out["ring_pi"] = float(cpi @ S @ c); out["ring_inplane"] = out["ring"] - out["ring_pi"]
+    cen = np.array([c @ mm @ c for mm in r1]); out["rms_extent_A"] = float(np.sqrt(max(c @ r2 @ c - cen @ cen, 0)) * BOHR)
+    return out
+
+
+COMPK = ("ring_pi", "ring_inplane", "O", "Calpha/CH3/H", "rms_extent_A")
+compN = [compose(mfN.mo_coeff[:, j]) for j in range(nmo)]
+with open(f"{OUT}/tables/neutral_MO_table.csv", "w", newline="") as fh:
+    w = csv.writer(fh); w.writerow(["MO_1based", "rel_HOMO_LUMO", "occ", "eps_Eh", "eps_eV", *COMPK])
+    for j in range(nmo):
+        rel = f"HOMO-{nocc - 1 - j}" if j < nocc - 1 else "HOMO" if j == nocc - 1 else "LUMO" if j == nocc else f"LUMO+{j - nocc}"
+        w.writerow([j + 1, rel, f"{mfN.mo_occ[j]:.0f}", f"{mfN.mo_energy[j]:.8f}", f"{mfN.mo_energy[j] * HEV:.4f}",
+                    *[f"{compN[j][k]:.4f}" for k in COMPK]])
+
+# ---------------- 2 TDDFT ----------------
+co, cv = mfN.mo_coeff[:, occN], mfN.mo_coeff[:, ~occN]; nvir = cv.shape[1]
+
+
+def solve(singlet, nstates, logname):
+    mfN.stdout = open(f"{OUT}/pyscf_logs/{logname}", "w"); mfN.verbose = 4
+    td = tdscf.TDDFT(mfN); td.singlet = singlet; td.nstates = nstates; td.conv_tol = 1e-7; td.max_cycle = 400
+    td.stdout = mfN.stdout; td.verbose = 4
+    td.kernel()
+    e = np.asarray(td.e); k = len(e)
+    Xa = np.array([td.xy[j][0] for j in range(k)]) * np.sqrt(2); Ya = np.array([td.xy[j][1] for j in range(k)]) * np.sqrt(2)
+    vind, hdiag = td.gen_vind(mfN)
+    vv = np.hstack([Xa.reshape(k, -1), Ya.reshape(k, -1)])
+    r = np.linalg.norm(np.asarray(vind(vv)).reshape(k, -1) - e[:, None] * vv, axis=1)
+    return td, e, Xa, Ya, r
+
+
+tdres = {}
+for spin, singlet in (("singlet", True), ("triplet", False)):
+    stamp(f"step 2 TDDFT {spin}")
+    td, e, Xa, Ya, r = solve(singlet, 28, f"tddft_{spin}_6-31Gs.log")
+    o = np.argsort(e)[:20]
+    td.analyze(verbose=4)                                       # PySCF standard state analysis into the log
+    f = td.oscillator_strength()[o] if singlet else np.zeros(20)
+    _, e40, _, _, _ = solve(singlet, 40, f"tddft_{spin}_40roots_check.log")
+    e40 = np.sort(e40)[:20]
+    tdres[spin] = {"e": e[o], "X": Xa[o], "Y": Ya[o], "f": f}
+    summary["steps"][f"2_tddft_{spin}"] = {
+        "n_solved": int(len(e)), "kept": 20, "max_residual_2norm": float(r[o].max()), "all_residual_below_1e-5": bool((r[o] < 1e-5).all()),
+        "lowest20_check_vs_40root_solve_max_abs_dE_eV": float(np.abs(np.sort(e[o]) - e40).max() * HEV),
+        "states": [{"root": i + 1, "e_eV": float(e[j] * HEV), "osc": float(f[i]), "residual": float(r[j])} for i, j in enumerate(o)]}
+    mfN.stdout.close(); mfN.stdout = sys.stdout
+
+with open(f"{OUT}/tables/tddft_states.csv", "w", newline="") as fh:
+    w = csv.writer(fh); w.writerow(["state", "e_eV", "e_nm", "osc_strength", "residual_2norm", "leading_NTO_weight", "second_NTO_weight", "top_canonical_pairs (weight of normalised X+Y)"])
+    for spin in ("singlet", "triplet"):
+        for s in summary["steps"][f"2_tddft_{spin}"]["states"]:
+            i = s["root"] - 1; T = tdres[spin]["X"][i] + tdres[spin]["Y"][i]; Tn = T / np.linalg.norm(T)
+            sv = np.linalg.svd(Tn, compute_uv=False); wt = sv ** 2 / (sv ** 2).sum()
+            ij = np.argsort(-(Tn ** 2).ravel())[:3]
+            cp = "; ".join(f"MO{q // nvir + 1}->MO{nocc + q % nvir + 1} {Tn.ravel()[q] ** 2:.3f}" for q in ij)
+            s["leading_NTO_weight"], s["second_NTO_weight"] = float(wt[0]), float(wt[1])
+            w.writerow([f"{spin[0].upper()}{s['root']}", f"{s['e_eV']:.4f}", f"{1239.84198 / s['e_eV']:.1f}", f"{s['osc']:.4f}",
+                        f"{s['residual']:.1e}", f"{wt[0]:.3f}", f"{wt[1]:.3f}", cp])
+
+# ---------------- 3 N+1 and N-1 ----------------
+ion = {}
+for key, charge, hint in (("Nplus1", -1, "anion"), ("Nminus1", +1, "cation")):
+    stamp(f"step 3 {key}")
+    m = build("6-31g*", charge, 1, f"{key}_UKS_6-31Gs.log"); mf = scf(m, False)
+    Ca, Cb = phase_fix(mf.mo_coeff[0]), phase_fix(mf.mo_coeff[1]); mf.mo_coeff = np.array([Ca, Cb])
+    st = stab(mf)
+    s2 = float(mf.spin_square()[0])
+    na, nb = int((mf.mo_occ[0] > 0).sum()), int((mf.mo_occ[1] > 0).sum())
+    ion[key] = dict(mf=mf, Ca=Ca, Cb=Cb, na=na, nb=nb)
+    summary["steps"][f"3_{key}"] = {"charge": charge, "spin_2S": 1, "converged": bool(mf.converged), "e_tot": mf.e_tot,
+                                     "S2": s2, "internal_stable": st, "alpha_HOMO_1based": na, "beta_HOMO_1based": nb,
+                                     "e_minus_neutral_eV": float((mf.e_tot - mfN.e_tot) * HEV)}
+    for sp, C, e, oc in (("alpha", Ca, mf.mo_energy[0], mf.mo_occ[0]), ("beta", Cb, mf.mo_energy[1], mf.mo_occ[1])):
+        molden.from_mo(m, f"{OUT}/orbitals_molden/{key}_UKS_6-31Gs_{sp}.molden", C, ene=e, occ=oc, spin="Alpha" if sp == "alpha" else "Beta")
+        ov = (mfN.mo_coeff.T @ S @ C) ** 2                          # |<neutral MO i | ion orbital j>|^2
+        nel = na if sp == "alpha" else nb
+        with open(f"{OUT}/tables/{key}_{sp}_orbital_table.csv", "w", newline="") as fh:
+            w = csv.writer(fh)
+            w.writerow(["orb_1based", "rel_HOMO", "occ", "eps_eV", *COMPK, "best_neutral_MO", "overlap2_best", "second_neutral_MO", "overlap2_second", "third_neutral_MO", "overlap2_third"])
+            for j in range(nmo):
+                b = np.argsort(-ov[:, j])[:3]; cj = compose(C[:, j])
+                w.writerow([j + 1, j + 1 - nel, f"{oc[j]:.0f}", f"{e[j] * HEV:.4f}", *[f"{cj[k]:.4f}" for k in COMPK],
+                            *sum(([int(b[q]) + 1, f"{ov[b[q], j]:.4f}"] for q in range(3)), [])])
+stamp("ions done")
+
+# ---------------- 4 NTO on neutral MOs ----------------
+nto_summary = {}
+for spin in ("singlet", "triplet"):
+    for i in range(5):
+        lab_s = f"{spin[0].upper()}{i + 1}"
+        T = tdres[spin]["X"][i] + tdres[spin]["Y"][i]; Tn = T / np.linalg.norm(T)
+        U, sv, Vt = np.linalg.svd(Tn, full_matrices=False); wt = sv ** 2 / (sv ** 2).sum()
+        K = max(2, int((wt >= 0.01).sum()))
+        H, P = U[:, :K].copy(), Vt[:K].T.copy()
+        for k in range(K):                                           # phase: largest AO coefficient positive
+            sh = np.sign((co @ H[:, k])[np.argmax(np.abs(co @ H[:, k]))]); H[:, k] *= sh
+            sp_ = np.sign((cv @ P[:, k])[np.argmax(np.abs(cv @ P[:, k]))]); P[:, k] *= sp_
+        # molden of the NTOs (hole then particle), occupation field = pair weight
+        Cn = np.hstack([co @ H, cv @ P]); en = np.zeros(2 * K); occ = np.concatenate([wt[:K], wt[:K]])
+        molden.from_mo(mol, f"{OUT}/orbitals_molden/NTO_{lab_s}.molden", Cn, ene=en, occ=occ)
+        with open(f"{OUT}/nto_mo_tables/NTO_{lab_s}_on_neutral_MOs.csv", "w", newline="") as fh:
+            w = csv.writer(fh)
+            hdr = ["MO_1based", "rel_HOMO_LUMO", "occ", "eps_eV"]
+            for k in range(K):
+                hdr += [f"pair{k + 1}_hole_coef", f"pair{k + 1}_hole_weight", f"pair{k + 1}_particle_coef", f"pair{k + 1}_particle_weight"]
+            w.writerow([f"# {lab_s}  E = {tdres[spin]['e'][i] * HEV:.4f} eV; NTO = SVD of normalised (X+Y); pair weights: "
+                        + ", ".join(f"pair{k + 1} {wt[k]:.4f}" for k in range(K))])
+            w.writerow(hdr)
+            for j in range(nmo):
+                rel = f"HOMO-{nocc - 1 - j}" if j < nocc - 1 else "HOMO" if j == nocc - 1 else "LUMO" if j == nocc else f"LUMO+{j - nocc}"
+                row = [j + 1, rel, f"{mfN.mo_occ[j]:.0f}", f"{mfN.mo_energy[j] * HEV:.4f}"]
+                for k in range(K):
+                    if j < nocc:
+                        row += [f"{H[j, k]:+.6f}", f"{H[j, k] ** 2:.6f}", "", ""]
+                    else:
+                        row += ["", "", f"{P[j - nocc, k]:+.6f}", f"{P[j - nocc, k] ** 2:.6f}"]
+                w.writerow(row)
+        # overlaps of the leading particle NTO with N+1 alpha orbitals and hole NTO with N-1 beta orbitals
+        ap, an_ = ion["Nplus1"], ion["Nminus1"]
+        pr = []
+        for k in range(K):
+            h = co @ H[:, k]; p = cv @ P[:, k]
+            hm = [(int(j) + nocc * 0 + 1, float(H[j, k] ** 2)) for j in np.argsort(-H[:, k] ** 2)[:4]]
+            pm = [(int(j) + nocc + 1, float(P[j, k] ** 2)) for j in np.argsort(-P[:, k] ** 2)[:4]]
+            pr.append({"pair": k + 1, "weight": float(wt[k]), "hole_top_neutral_MOs": hm, "particle_top_neutral_MOs": pm,
+                       "hole_comp": compose(h), "particle_comp": compose(p),
+                       "particle_overlap_Nplus1_alpha_HOMO": float(abs(p @ S @ ap["Ca"][:, ap["na"] - 1])),
+                       "hole_overlap_Nminus1_beta_LUMO": float(abs(h @ S @ an_["Cb"][:, an_["nb"]]))})
+        nto_summary[lab_s] = {"e_eV": float(tdres[spin]["e"][i] * HEV), "pairs": pr}
+summary["nto"] = nto_summary
+summary["wall_s"] = time.time() - T0
+json.dump(summary, open(f"{OUT}/summary.json", "w"), indent=1, default=float)
+stamp("done")
+#INFO: ******************** input file end ********************
+
+
+System: uname_result(system='Linux', node='<host>', release='6.18.58.1-microsoft-standard-WSL2', version='#1 SMP PREEMPT_DYNAMIC Tue Oct 27 00:24:11 UTC 2026', machine='x86_64')  Threads 16
+Python 3.12.16 (main, Oct 26 2026, 11:37:43) [GCC 15.3.0]
+numpy 2.5.5  scipy 1.18.1  h5py 3.16.0
+Date: Mon Dec 14 14:53:12 2026
+PySCF version 2.15.1
+PySCF path  <home>/miniconda3/envs/pyscf/lib/python3.12/site-packages/pyscf
+
+[CONFIG] conf_file None
+[INPUT] verbose = 4
+[INPUT] num. atoms = 19
+[INPUT] num. electrons = 66
+[INPUT] charge = 0
+[INPUT] spin (= nelec alpha-beta = 2S) = 0
+[INPUT] symmetry False subgroup None
+[INPUT] Mole.unit = Angstrom
+[INPUT] Symbol           X                Y                Z      unit          X                Y                Z       unit  Magmom
+[INPUT]  1 C      2.511506818500  -0.438133661400   1.015006028600 AA    4.746060046943  -0.827952625999   1.918083408836 Bohr   0.0
+[INPUT]  2 C      1.673822995100   0.196044033800  -0.095620588800 AA    3.163067041738   0.370469532237  -0.180696724702 Bohr   0.0
+[INPUT]  3 O      2.459636115300   0.093240822700  -1.292602210700 AA    4.648038624006   0.176199618532  -2.442664166230 Bohr   0.0
+[INPUT]  4 C      0.309117356000  -0.459597342500  -0.250595448100 AA    0.584147143190  -0.868513104903  -0.473556764972 Bohr   0.0
+[INPUT]  5 C      0.181892220300  -1.714715318900  -0.866129418400 AA    0.343726480556  -3.240342334317  -1.636747389205 Bohr   0.0
+[INPUT]  6 C     -1.068970401600  -2.325171031500  -0.982688200800 AA   -2.020061294290  -4.393936442307  -1.857011565354 Bohr   0.0
+[INPUT]  7 C     -2.212069246200  -1.690995865500  -0.482994204600 AA   -4.180205043891  -3.195519063567  -0.912726766446 Bohr   0.0
+[INPUT]  8 C     -2.095847976400  -0.440265348700   0.129178316900 AA   -3.960578674120  -0.831980931179   0.244111640173 Bohr   0.0
+[INPUT]  9 C     -0.842427280500   0.170774567900   0.239434228200 AA   -1.591956840007   0.322717162372   0.452465116145 Bohr   0.0
+[INPUT] 10 H      1.994810995000  -0.360394633100   1.977681237800 AA    3.769646450821  -0.681047153322   3.737275901133 Bohr   0.0
+[INPUT] 11 H      2.690109328200  -1.497619223900   0.800720030600 AA    5.083569875436  -2.830090172055   1.513141560287 Bohr   0.0
+[INPUT] 12 H      3.479131031000   0.070037307300   1.089514884200 AA    6.574604800066   0.132351329299   2.058884739775 Bohr   0.0
+[INPUT] 13 H      1.519780793400   1.259460235700   0.146407535200 AA    2.871969468900   2.380034910253   0.276670144101 Bohr   0.0
+[INPUT] 14 H      1.944606373700   0.451201388900  -2.033603112400 AA    3.674773466377   0.852647052044  -3.842952928499 Bohr   0.0
+[INPUT] 15 H      1.067957655000  -2.205670580100  -1.260208282100 AA    2.018147480583  -4.168113317400  -2.381448513078 Bohr   0.0
+[INPUT] 16 H     -1.152679266100  -3.296803869100  -1.463581494000 AA   -2.178248122394  -6.230056399005  -2.765768184642 Bohr   0.0
+[INPUT] 17 H     -3.185248228700  -2.166643845700  -0.574670750800 AA   -6.019246790999  -4.094363477847  -1.085970330810 Bohr   0.0
+[INPUT] 18 H     -2.979099819500   0.063508476000   0.514157674700 AA   -5.629682756596   0.120013626229   0.971617190026 Bohr   0.0
+[INPUT] 19 H     -0.759402053700   1.148903899200   0.710272624400 AA   -1.435061899925   2.171113712933   1.342220733892 Bohr   0.0
+
+nuclear repulsion = 423.061112677837
+number of shells = 92
+number of NR pGTOs = 319
+number of NR cGTOs = 182
+basis = 6-31+g*
+ecp = {}
+CPU time:         3.29
+
+
+******** <class 'pyscf.dft.rks.RKS'> ********
+method = RKS
+initial guess = minao
+damping factor = 0
+level_shift factor = 0
+DIIS = <class 'pyscf.scf.diis.CDIIS'>
+diis_start_cycle = 1
+diis_space = 8
+diis_damp = 0
+SCF conv_tol = 1e-10
+SCF conv_tol_grad = None
+SCF max_cycles = 300
+direct_scf = True
+direct_scf_tol = 1e-13
+chkfile to save SCF result = <tmp>
+max_memory 11000 MB (current use 104 MB)
+XC library pyscf.dft.libxc version 7.1.2
+    S. Lehtola, C. Steigemann, M. J. T. Oliveira, and M. A. L. Marques,  SoftwareX 7, 1–5 (2018)
+XC functionals = b3lyp
+    P. J. Stephens, F. J. Devlin, C. F. Chabalowski, and M. J. Frisch,  J. Phys. Chem. 98, 11623 (1994)
+radial grids: 
+    Treutler-Ahlrichs [JCP 102, 346 (1995); DOI:10.1063/1.469408] (M4) radial grids
+    
+becke partition: Becke, JCP 88, 2547 (1988); DOI:10.1063/1.454033
+pruning grids: <function nwchem_prune at 0x7a4d4cef9ee0>
+grids dens level: 4
+symmetrized grids: False
+atomic radii adjust function: <function treutler_atomic_radii_adjust at 0x7a4d4cef9e40>
+small_rho_cutoff = 0
+Set gradient conv threshold to 1e-05
+Initial guess from minao.
+tot grids = 414208
+init E= -387.222725280168
+  HOMO = -0.293585983299434  LUMO = -0.0934506258506042  gap/eV = 5.44596
+cycle= 1 E= -385.98633624047  delta_E= 1.24  |g|= 0.715  |ddm|=   18
+  HOMO = -0.141630769727014  LUMO = 0.00561353487231608  gap/eV = 4.00672
+cycle= 2 E= -385.849172198662  delta_E= 0.137  |g|=  1.1  |ddm|=   21
+  HOMO = -0.243372752925325  LUMO = -0.0127011093993756  gap/eV = 6.27690
+cycle= 3 E= -386.097297934496  delta_E= -0.248  |g|= 0.131  |ddm|= 15.2
+  HOMO = -0.256080442801766  LUMO = -0.0244528803481804  gap/eV = 6.30291
+cycle= 4 E= -386.10080795868  delta_E= -0.00351  |g|= 0.0423  |ddm|= 2.07
+  HOMO = -0.252293204075952  LUMO = -0.0208609032768492  gap/eV = 6.29759
+cycle= 5 E= -386.101225202163  delta_E= -0.000417  |g|= 0.0129  |ddm|= 0.427
+  HOMO = -0.252201758624496  LUMO = -0.0206524478775887  gap/eV = 6.30078
+cycle= 6 E= -386.101261920194  delta_E= -3.67e-05  |g|= 0.00629  |ddm|= 0.0967
+  HOMO = -0.252259741836828  LUMO = -0.0206984190654899  gap/eV = 6.30110
+cycle= 7 E= -386.101273291621  delta_E= -1.14e-05  |g|= 0.000462  |ddm|= 0.0385
+  HOMO = -0.25229174320578  LUMO = -0.0207262745788745  gap/eV = 6.30122
+cycle= 8 E= -386.101273330864  delta_E= -3.92e-08  |g|= 0.000255  |ddm|= 0.00857
+  HOMO = -0.252286204230181  LUMO = -0.0207221772047378  gap/eV = 6.30118
+cycle= 9 E= -386.1012733459  delta_E= -1.5e-08  |g|= 8.21e-05  |ddm|= 0.00206
+  HOMO = -0.252286733017058  LUMO = -0.020722200051269  gap/eV = 6.30119
+cycle= 10 E= -386.101273347657  delta_E= -1.76e-09  |g|= 2.98e-05  |ddm|= 0.000821
+  HOMO = -0.25228668977019  LUMO = -0.0207221234563377  gap/eV = 6.30119
+cycle= 11 E= -386.101273347882  delta_E= -2.24e-10  |g|= 7.84e-06  |ddm|= 0.000132
+  HOMO = -0.252286415779353  LUMO = -0.0207219300852614  gap/eV = 6.30119
+cycle= 12 E= -386.101273347897  delta_E= -1.55e-11  |g|= 2.58e-06  |ddm|= 5.06e-05
+  HOMO = -0.252286582465141  LUMO = -0.0207220255012524  gap/eV = 6.30119
+Extra cycle  E= -386.101273347895  delta_E= 2.16e-12  |g|= 3.96e-06  |ddm|= 4.09e-05
+converged SCF energy = -386.101273347895
